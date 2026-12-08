@@ -14,7 +14,7 @@ struct ContentView: View {
             Text("Machine Guide")
                 .font(.extraLargeTitle)
 
-            Text("Look at the machine. Labels, arrows and warnings snap onto it.")
+            Text("Look at the object. Labels, arrows and warnings snap onto it.")
                 .font(.title3)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
