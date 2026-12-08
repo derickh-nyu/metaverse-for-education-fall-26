@@ -19,9 +19,13 @@ import SwiftUI
 ///   y: -1 = bottom,     1 = top
 ///   z: -1 = back,       1 = front
 /// The label floats just outside the object in that direction.
+///
+/// `detail` is shown when someone taps the label. `pickUpWarning` replaces all the labels
+/// while the object is lifted or tilted, and goes away when it's put back down.
 struct ObjectGuide {
     let title: String
     let labels: [GuideLabel]
+    var pickUpWarning: GuideLabel? = nil
 }
 
 struct GuideLabel: Identifiable {
@@ -29,6 +33,7 @@ struct GuideLabel: Identifiable {
     let icon: String          // SF Symbol name
     var color: Color = .white
     let spot: SIMD3<Float>
+    var detail: String? = nil
 
     var id: String { text }
 }
@@ -41,16 +46,24 @@ enum ObjectGuides {
             labels: [
                 GuideLabel(text: "Pull Tab: Lift, Then Push Back",
                            icon: "hand.point.up.left.fill",
-                           spot: [0, 1, 0]),
+                           spot: [0, 1, 0],
+                           detail: "Lift the back of the tab until the can opens, then push the tab back down flat."),
                 GuideLabel(text: "200 mg Caffeine: Check the Label",
                            icon: "exclamationmark.triangle.fill",
                            color: .orange,
-                           spot: [1, 0.3, 0]),
+                           spot: [1, 0.3, 0],
+                           detail: "About two cups of coffee. The FDA suggests up to 400 mg a day for most healthy adults."),
                 GuideLabel(text: "Aluminum: Recyclable",
                            icon: "arrow.3.trianglepath",
                            color: .green,
-                           spot: [-1, -0.3, 0]),
-            ]
+                           spot: [-1, -0.3, 0],
+                           detail: "Rinse it and put it in recycling. Aluminum can be recycled again and again."),
+            ],
+            pickUpWarning: GuideLabel(text: "Carbonated: Don't Shake",
+                                      icon: "exclamationmark.octagon.fill",
+                                      color: .red,
+                                      spot: [0, 1, 0],
+                                      detail: "Shaking builds up pressure, so it can spray when you open it.")
         ),
     ]
 

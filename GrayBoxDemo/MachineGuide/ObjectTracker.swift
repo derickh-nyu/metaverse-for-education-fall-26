@@ -35,7 +35,7 @@ final class ObjectTracker {
             case .searching: "Look at the object to find it…"
             case .tracking(let title): "Found: \(title). Labels attached."
             case .lost: "Lost sight of the object. Look back at it."
-            case .simulatorPreview(let title): "Simulator: showing the \(title) scan. Real tracking needs a Vision Pro."
+            case .simulatorPreview(let title): "Simulator: showing the \(title) scan. Drag it, or lift it to pick it up. Real tracking needs a Vision Pro."
             case .simulatorFallback: "Object tracking isn't available here (Simulator). Showing the gray-box stand-in."
             case .failed(let reason): reason
             }
@@ -67,6 +67,15 @@ final class ObjectTracker {
     private(set) var objectCenter: SIMD3<Float> = .zero
     private(set) var objectExtent: SIMD3<Float> = [0.5, 0.4, 0.4]
 
+    /// True while the object is lifted 5 cm or more, or tilted more than 30°.
+    /// The labels switch to the guide's pick-up warning while it's true.
+    private(set) var isPickedUp = false
+
+    /// Shows an enlarged, spinning copy of the object's 3D model above it.
+    var isExploring = false {
+        didSet { Task { await updateExploreModel() } }
+    }
+
     /// Root entity that follows the physical object.
     let machineRoot = Entity()
 
@@ -78,6 +87,13 @@ final class ObjectTracker {
     /// The anchor `machineRoot` is following, and whether it's currently in view.
     private var activeAnchorID: UUID?
     private var activeAnchorIsTracked = false
+
+    /// The lowest the object has been since it was found, to tell when it's lifted.
+    private var restingHeight: Float?
+    /// The shown object's 3D model, for Explore.
+    private var modelURL: URL?
+    private var exploreModel: Entity?
+    private var spinTask: Task<Void, Never>?
 
     init() {
         machineRoot.name = "TrackedMachine"
@@ -149,6 +165,9 @@ final class ObjectTracker {
         session = ARKitSession()   // a stopped session can't be reused; get a fresh one for next time
         referenceObjects = [:]
         activeAnchorID = nil
+        restingHeight = nil
+        isPickedUp = false
+        isExploring = false
         machineRoot.isEnabled = false
         setStatus(.idle)
     }
@@ -181,7 +200,26 @@ final class ObjectTracker {
         machineRoot.transform = Transform(matrix: anchor.originFromAnchorTransform)
         // Hide content while the object isn't visible, like `isEnabled = anchor.isTracked` in the WWDC sample.
         machineRoot.isEnabled = anchor.isTracked
+        if anchor.isTracked { updatePickUp() }
         setStatus(anchor.isTracked ? .tracking(activeGuide?.title ?? "object") : .lost)
+    }
+
+    /// Simulator: moves the stand-in object, like picking up the real one.
+    func moveStandIn(to position: SIMD3<Float>) {
+        machineRoot.setPosition(position, relativeTo: nil)
+        updatePickUp()
+    }
+
+    private func updatePickUp() {
+        let transform = machineRoot.transformMatrix(relativeTo: nil)
+        let height = transform.columns.3.y
+        let up = simd_normalize(SIMD3<Float>(transform.columns.1.x, transform.columns.1.y, transform.columns.1.z))
+        let tilt = acos(min(1, max(-1, simd_dot(up, [0, 1, 0]))))
+
+        let rest = min(restingHeight ?? height, height)
+        restingHeight = rest
+        let pickedUp = height - rest > 0.05 || tilt > .pi / 6
+        if isPickedUp != pickedUp { isPickedUp = pickedUp }
     }
 
     /// Switches labels and overlay to a newly found object.
@@ -190,6 +228,9 @@ final class ObjectTracker {
         activeGuide = ObjectGuides.guide(for: entry.name)
         objectCenter = boundingBox.center
         objectExtent = boundingBox.extent
+        restingHeight = nil
+        modelURL = entry.object.usdzFile
+        Task { await updateExploreModel() }
 
         overlay?.removeFromParent()
         overlay = nil
@@ -226,15 +267,47 @@ final class ObjectTracker {
         let guideName = name ?? usdz.deletingPathExtension().lastPathComponent
         machineRoot.findEntity(named: "PreviewModel")?.removeFromParent()
         model.name = "PreviewModel"
+        // Lets ImmersiveView's drag gesture grab the model.
+        let modelBounds = model.visualBounds(relativeTo: model)
+        model.components.set(CollisionComponent(shapes: [
+            .generateBox(size: modelBounds.extents).offsetBy(translation: modelBounds.center)
+        ]))
+        model.components.set(InputTargetComponent())
         machineRoot.addChild(model)
         machineRoot.transform = Transform(translation: [-0.5, 1.25, -0.8])
+        modelURL = usdz
+        restingHeight = nil
 
         let bounds = model.visualBounds(relativeTo: machineRoot)
         objectCenter = bounds.center
         objectExtent = bounds.extents
         activeGuide = ObjectGuides.guide(for: guideName)
         machineRoot.isEnabled = true
+        updatePickUp()   // records the starting height, so a later lift is noticed
         setStatus(.simulatorPreview(activeGuide?.title ?? guideName))
+    }
+
+    private func updateExploreModel() async {
+        spinTask?.cancel()
+        exploreModel?.removeFromParent()
+        exploreModel = nil
+        guard isExploring, let modelURL, let model = try? await Entity(contentsOf: modelURL),
+              isExploring else { return }   // check again: it may have been turned off while loading
+
+        // Twice the size, floating just above the object (its origin is at its bottom).
+        machineRoot.findEntity(named: "ExploreModel")?.removeFromParent()
+        model.name = "ExploreModel"
+        model.scale = [2, 2, 2]
+        model.position = [objectCenter.x, objectCenter.y + objectExtent.y / 2 + 0.1, objectCenter.z]
+        machineRoot.addChild(model)
+        exploreModel = model
+
+        spinTask = Task { [weak model] in
+            while !Task.isCancelled, let model {
+                model.orientation *= simd_quatf(angle: 0.02, axis: [0, 1, 0])
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+        }
     }
 
     private func showGrayBoxFallback() {

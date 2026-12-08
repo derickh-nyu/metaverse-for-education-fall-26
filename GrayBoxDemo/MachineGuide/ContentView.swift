@@ -14,7 +14,7 @@ struct ContentView: View {
             Text("Machine Guide")
                 .font(.extraLargeTitle)
 
-            Text("Look at the object. Labels, arrows and warnings snap onto it.")
+            Text("Look at the object. Labels, arrows and warnings snap onto it. Tap a label to learn more, or pick the object up.")
                 .font(.title3)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -27,6 +27,7 @@ struct ContentView: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 Toggle("Show 3D model overlay", isOn: $tracker.showModelOverlay)
+                Toggle("Explore: enlarged, spinning 3D model", isOn: $tracker.isExploring)
             }
             .frame(maxWidth: 520)
 
