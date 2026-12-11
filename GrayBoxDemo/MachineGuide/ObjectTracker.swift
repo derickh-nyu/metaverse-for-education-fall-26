@@ -19,20 +19,20 @@ final class ObjectTracker {
         case idle
         case loading
         case requestingPermission
-        case searching
-        case tracking
-        case lost
+        case searching([String])
+        case tracking(String)
+        case lost(String)
         case simulatorFallback
         case failed(String)
 
         var message: String {
             switch self {
             case .idle: "Tap Start to begin tracking."
-            case .loading: "Loading reference object…"
+            case .loading: "Loading reference objects…"
             case .requestingPermission: "Requesting world-sensing permission…"
-            case .searching: "Look at the machine to find it…"
-            case .tracking: "Machine found. Labels attached."
-            case .lost: "Lost sight of the machine. Look back at it."
+            case .searching(let names): "Looking for: \(names.joined(separator: ", ")). Look at the object…"
+            case .tracking(let name): "Found \(name). Labels attached."
+            case .lost(let name): "Lost sight of \(name). Look back at it."
             case .simulatorFallback: "Object tracking isn't available here (Simulator). Showing the gray-box stand-in."
             case .failed(let reason): reason
             }
@@ -49,15 +49,12 @@ final class ObjectTracker {
         }
     }
 
-    /// Name of the Create ML output in the app bundle (without extension).
-    let referenceObjectName = "MyObjectTracker 1"
-
     var status: Status = .idle
 
     /// Show the USDZ packaged inside the reference object as a translucent overlay,
     /// so you can judge tracking quality (tutorial: "Export the reference object file").
     var showModelOverlay = true {
-        didSet { overlay?.isEnabled = showModelOverlay }
+        didSet { updateOverlayVisibility() }
     }
 
     /// Bounding box of the tracked object, in the anchor's own space. Used to lay out labels.
@@ -68,7 +65,12 @@ final class ObjectTracker {
     let machineRoot = Entity()
 
     private var session = ARKitSession()
-    private var overlay: Entity?
+    /// One translucent model per reference object, keyed by ReferenceObject.id.
+    private var overlays: [UUID: Entity] = [:]
+    /// The anchor the labels are currently attached to (if several objects are visible, the first one wins).
+    private var activeAnchorID: UUID?
+    private var activeReferenceObjectID: UUID?
+    private var activeIsTracked = false
 
     init() {
         machineRoot.name = "TrackedMachine"
@@ -84,20 +86,35 @@ final class ObjectTracker {
             return
         }
 
-        // 1. Load the .referenceobject trained in Create ML.
+        // 1. Load EVERY .referenceobject trained in Create ML that is in the app bundle.
+        //    To track another object, just drag its .referenceobject into the MachineGuide folder
+        //    (make sure "MachineGuide" is ticked under Target Membership).
         setStatus(.loading)
-        guard let url = Bundle.main.url(forResource: referenceObjectName, withExtension: "referenceobject") else {
-            setStatus(.failed("Can't find \(referenceObjectName).referenceobject in the app bundle. Check its Target Membership."))
+        let urls = Bundle.main.urls(forResourcesWithExtension: "referenceobject", subdirectory: nil) ?? []
+        guard !urls.isEmpty else {
+            setStatus(.failed("No .referenceobject file in the app bundle. Select the file in Xcode and tick MachineGuide under Target Membership."))
+            print("[ObjectTracker] No .referenceobject files found in \(Bundle.main.bundlePath)")
             return
         }
-        let referenceObject: ReferenceObject
-        do {
-            referenceObject = try await loadReferenceObject(from: url)
-        } catch {
-            setStatus(.failed("Couldn't load the reference object: \(error.localizedDescription)"))
+
+        var referenceObjects: [ReferenceObject] = []
+        var loadErrors: [String] = []
+        for url in urls {
+            do {
+                let object = try await ReferenceObject(from: url)
+                referenceObjects.append(object)
+                await addModelOverlay(for: object)
+                print("[ObjectTracker] Loaded \(url.lastPathComponent)")
+            } catch {
+                loadErrors.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                print("[ObjectTracker] Failed to load \(url.lastPathComponent): \(error)")
+            }
+        }
+        guard !referenceObjects.isEmpty else {
+            setStatus(.failed("Couldn't load reference objects. \(loadErrors.joined(separator: " "))"))
             return
         }
-        await addModelOverlay(for: referenceObject)
+        let names = referenceObjects.map(\.name)
 
         // 2. Ask for world-sensing permission (needs NSWorldSensingUsageDescription).
         setStatus(.requestingPermission)
@@ -107,29 +124,38 @@ final class ObjectTracker {
             return
         }
 
-        // 3. Run an ObjectTrackingProvider in an ARKitSession.
-        let provider = ObjectTrackingProvider(referenceObjects: [referenceObject])
+        // 3. Run an ObjectTrackingProvider with all reference objects in an ARKitSession.
+        let provider = ObjectTrackingProvider(referenceObjects: referenceObjects)
         do {
             try await session.run([provider])
         } catch {
             setStatus(.failed("Couldn't start object tracking: \(error.localizedDescription)"))
             return
         }
-        setStatus(.searching)
+        setStatus(.searching(names))
+        print("[ObjectTracker] Tracking started for \(names)")
 
         // 4. Consume anchor updates and move the content with the object.
         for await update in provider.anchorUpdates {
             let anchor = update.anchor
             switch update.event {
-            case .added:
-                objectCenter = anchor.boundingBox.center
-                objectExtent = anchor.boundingBox.extent
-                follow(anchor)
-            case .updated:
-                follow(anchor)
+            case .added, .updated:
+                if anchor.isTracked {
+                    // Another object already has the labels and is still visible: leave it.
+                    if let active = activeAnchorID, active != anchor.id, activeIsTracked { continue }
+                    follow(anchor)
+                } else if anchor.id == activeAnchorID {
+                    activeIsTracked = false
+                    machineRoot.isEnabled = false
+                    setStatus(.lost(anchor.referenceObject.name))
+                }
             case .removed:
-                machineRoot.isEnabled = false
-                setStatus(.searching)
+                if anchor.id == activeAnchorID {
+                    activeAnchorID = nil
+                    activeIsTracked = false
+                    machineRoot.isEnabled = false
+                    setStatus(.searching(names))
+                }
             }
         }
     }
@@ -137,38 +163,51 @@ final class ObjectTracker {
     func stop() {
         session.stop()
         session = ARKitSession()   // a stopped session can't be reused; get a fresh one for next time
+        activeAnchorID = nil
+        activeIsTracked = false
         machineRoot.isEnabled = false
         setStatus(.idle)
     }
 
     // MARK: - Helpers
 
-    private func loadReferenceObject(from url: URL) async throws -> ReferenceObject {
-        // High frame rate tracking (WWDC26) needs the visionOS 27 SDK / Xcode 27.
-        // Once you have it, you can replace this line with:
-        //   var configuration = ReferenceObject.Configuration()
-        //   configuration.highFrameRateTrackingEnabled = true
-        //   return try await ReferenceObject(from: url, configuration: configuration)
-        return try await ReferenceObject(from: url)
-    }
+    // High frame rate tracking (WWDC26) needs the visionOS 27 SDK / Xcode 27. Once you have it, load with:
+    //   var configuration = ReferenceObject.Configuration()
+    //   configuration.highFrameRateTrackingEnabled = true
+    //   try await ReferenceObject(from: url, configuration: configuration)
 
     private func follow(_ anchor: ObjectAnchor) {
+        if activeAnchorID != anchor.id {
+            // Labels move to this object: lay them out around its bounding box.
+            print("[ObjectTracker] Found \(anchor.referenceObject.name)")
+            activeAnchorID = anchor.id
+            activeReferenceObjectID = anchor.referenceObject.id
+            objectCenter = anchor.boundingBox.center
+            objectExtent = anchor.boundingBox.extent
+            updateOverlayVisibility()
+        }
+        activeIsTracked = true
         machineRoot.transform = Transform(matrix: anchor.originFromAnchorTransform)
-        // Hide content while the object isn't visible, like `isEnabled = anchor.isTracked` in the WWDC sample.
-        machineRoot.isEnabled = anchor.isTracked
-        setStatus(anchor.isTracked ? .tracking : .lost)
+        machineRoot.isEnabled = true
+        setStatus(.tracking(anchor.referenceObject.name))
     }
 
     private func addModelOverlay(for referenceObject: ReferenceObject) async {
         // usdzFile is nil if "Strip USDZ Files from Reference Object" is turned on in Build Settings.
-        guard overlay == nil,
+        guard overlays[referenceObject.id] == nil,
               let usdz = referenceObject.usdzFile,
               let model = try? await Entity(contentsOf: usdz) else { return }
         model.name = "ModelOverlay"
         model.components.set(OpacityComponent(opacity: 0.35))
-        model.isEnabled = showModelOverlay
+        model.isEnabled = false
         machineRoot.addChild(model)
-        overlay = model
+        overlays[referenceObject.id] = model
+    }
+
+    private func updateOverlayVisibility() {
+        for (id, overlay) in overlays {
+            overlay.isEnabled = showModelOverlay && id == activeReferenceObjectID
+        }
     }
 
     private func showGrayBoxFallback() {
